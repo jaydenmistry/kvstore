@@ -151,7 +151,9 @@ Create packages only when the phase that needs them begins.
   `withAsyncWrites`, background writes finish and are reported at random
   times (slowly in some runs), and a crash loses the unfinished ones.
 - KV tests (`internal/kv`) run simulated clients that retry like real ones and
-  check the whole history with a linearizability checker, per key.
+  check the whole history with a linearizability checker, per key. Half the
+  chaos runs use `withAsyncWrites`, on three nodes, where the leader's own
+  copy is half of every majority.
 - Tests over real sockets (TCP transport, server end to end) cannot avoid real
   time. They poll with generous deadlines and never sleep for a fixed time.
 - `make chaos` (cmd/kvchaos) runs real kvserver processes with Raft traffic
