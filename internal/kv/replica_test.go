@@ -3,6 +3,7 @@ package kv
 import (
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/jaydenmistry/kvstore/internal/raft"
@@ -420,5 +421,34 @@ func TestSubmitBatchOnFollower(t *testing.T) {
 		if !cl.done || !errors.Is(cl.res.Err, ErrNotLeader) || cl.res.Leader != l {
 			t.Fatalf("request on a follower: done %v, %+v; want ErrNotLeader naming %d", cl.done, cl.res, l)
 		}
+	}
+}
+
+func TestRequestCompletesWhenLeaderWriteIsReported(t *testing.T) {
+	// A single node's write commits only once its background write is
+	// reported, and the request completes then, not at the next tick.
+	c := newCluster(t, 1, 1, false, withAsyncWrites(math.MaxInt)) // tick never finishes writes
+	for c.nodes[1].raft.Status().State != raft.Leader {
+		c.tick()
+	}
+	s := c.asyncs[1]
+	persisted := func() {
+		t.Helper()
+		if err := s.write(len(s.pending)); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.nodes[1].Persisted(s.index, s.term); err != nil {
+			t.Fatal(err)
+		}
+	}
+	persisted() // the no-op
+
+	cl := c.submit(1, Request{Op: OpRegister})
+	if cl.done {
+		t.Fatalf("completed before the leader's write finished: %+v", cl.res)
+	}
+	persisted()
+	if !cl.done || cl.res.Err != nil || cl.res.ClientID == 0 {
+		t.Fatalf("after the leader's write was reported: done %v, %+v", cl.done, cl.res)
 	}
 }

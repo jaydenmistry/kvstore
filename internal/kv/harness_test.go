@@ -45,6 +45,11 @@ type cluster struct {
 	saves map[uint64]int
 	// queued holds requests for each node until flush submits them.
 	queued map[uint64][]Submission
+	// async, if set, gives every node background writes, which tick
+	// finishes and reports at random times (see asyncStorage): each tick,
+	// with probability 1/async.
+	async  int
+	asyncs map[uint64]*asyncStorage
 }
 
 // clusterOption configures a cluster before its nodes start.
@@ -60,6 +65,12 @@ func withPreVote(on bool) clusterOption {
 
 func withMaxSessions(n uint64) clusterOption {
 	return func(c *cluster) { c.maxSessions = n }
+}
+
+// withAsyncWrites gives nodes background writes, finished and reported
+// each tick with probability 1/slowness. Zero turns them off.
+func withAsyncWrites(slowness int) clusterOption {
+	return func(c *cluster) { c.async = slowness }
 }
 
 // setSnapshotEvery sets how often every node, running or restarted later,
@@ -84,6 +95,7 @@ func newCluster(t *testing.T, n int, seed uint64, disk bool, opts ...clusterOpti
 		storage: map[uint64]raft.Storage{},
 		saves:   map[uint64]int{},
 		queued:  map[uint64][]Submission{},
+		asyncs:  map[uint64]*asyncStorage{},
 	}
 	if disk {
 		c.disks = map[uint64]*vfs.Mem{}
@@ -123,6 +135,12 @@ func (c *cluster) start(id uint64) {
 		}
 		c.storage[id] = s
 	}
+	var storage raft.Storage = countingStorage{c.storage[id], func() { c.saves[id]++ }}
+	if c.async > 0 {
+		// A new one each start: a crash lost the old one's pending writes.
+		c.asyncs[id] = &asyncStorage{Storage: storage}
+		storage = c.asyncs[id]
+	}
 	r, err := raft.New(raft.Config{
 		ID:            id,
 		Peers:         c.ids,
@@ -130,7 +148,7 @@ func (c *cluster) start(id uint64) {
 		HeartbeatTick: heartbeatTick,
 		CheckQuorum:   c.checkQuorum,
 		PreVote:       c.preVote,
-		Storage:       countingStorage{c.storage[id], func() { c.saves[id]++ }},
+		Storage:       storage,
 		Transport:     c.net.Endpoint(id),
 		Rand:          rand.New(rand.NewPCG(c.rng.Uint64(), id)),
 	})
@@ -152,6 +170,68 @@ func (s countingStorage) Save(hs *raft.HardState, entries []raft.Entry) error {
 		s.saved()
 	}
 	return s.Storage.Save(hs, entries)
+}
+
+// asyncStorage gives a node background writes (raft.AsyncStorage) that the
+// harness finishes when it chooses, as in the raft package's harness. Like
+// raft.BackgroundStorage, a Save or SaveSnapshot first writes everything
+// pending. A crash loses what is still pending, and reports not yet
+// delivered.
+type asyncStorage struct {
+	raft.Storage
+	pending [][]raft.Entry
+	// index and term are the last entry written in the background, and
+	// unreported says Persisted has not been told yet.
+	index, term uint64
+	unreported  bool
+}
+
+func (s *asyncStorage) SaveAsync(entries []raft.Entry) {
+	s.pending = append(s.pending, slices.Clone(entries))
+}
+
+// write writes the first n pending writes.
+func (s *asyncStorage) write(n int) error {
+	for _, ents := range s.pending[:n] {
+		if err := s.Storage.Save(nil, ents); err != nil {
+			return err
+		}
+		s.index, s.term, s.unreported = ents[len(ents)-1].Index, ents[len(ents)-1].Term, true
+	}
+	s.pending = s.pending[n:]
+	return nil
+}
+
+func (s *asyncStorage) Save(hs *raft.HardState, entries []raft.Entry) error {
+	if err := s.write(len(s.pending)); err != nil {
+		return err
+	}
+	return s.Storage.Save(hs, entries)
+}
+
+func (s *asyncStorage) SaveSnapshot(snap raft.Snapshot) error {
+	if err := s.write(len(s.pending)); err != nil {
+		return err
+	}
+	return s.Storage.SaveSnapshot(snap)
+}
+
+// finishWrites finishes some of a node's background writes, and maybe
+// reports the last one finished, each at random.
+func (c *cluster) finishWrites(id uint64) {
+	c.t.Helper()
+	s := c.asyncs[id]
+	if len(s.pending) > 0 && c.rng.IntN(c.async) == 0 {
+		if err := s.write(1 + c.rng.IntN(len(s.pending))); err != nil {
+			c.fatalf("node %d background write: %v", id, err)
+		}
+	}
+	if s.unreported && c.rng.IntN(c.async) == 0 {
+		s.unreported = false
+		if err := c.nodes[id].Persisted(s.index, s.term); err != nil {
+			c.fatalf("node %d Persisted: %v", id, err)
+		}
+	}
 }
 
 func (c *cluster) crash(id uint64) {
@@ -178,6 +258,11 @@ func (c *cluster) tick() {
 			if err := c.nodes[id].Step(run...); err != nil {
 				c.fatalf("node %d Step: %v", id, err)
 			}
+		}
+	}
+	for _, id := range c.ids {
+		if c.async > 0 && c.nodes[id] != nil {
+			c.finishWrites(id)
 		}
 	}
 	for _, id := range c.ids {

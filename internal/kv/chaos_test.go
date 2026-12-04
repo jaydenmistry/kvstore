@@ -161,8 +161,17 @@ func TestLinearizableUnderChaos(t *testing.T) {
 		if seed%4 == 3 {
 			maxSessions = 3
 		}
-		c := newCluster(t, 5, seed, seed%2 == 1, withCheckQuorum(seed/4%2 == 1), withPreVote(seed/8%2 == 1),
-			withMaxSessions(maxSessions))
+		// Half the runs write the leader's entries in the background,
+		// some of them on a slow disk. Those runs have three nodes, where
+		// the leader's own copy is half of every majority, so counting it
+		// before it is durable can lose a write.
+		async := []int{0, 2, 0, 10}[seed/16%4]
+		n := 5
+		if async > 0 {
+			n = 3
+		}
+		c := newCluster(t, n, seed, seed%2 == 1, withCheckQuorum(seed/4%2 == 1), withPreVote(seed/8%2 == 1),
+			withMaxSessions(maxSessions), withAsyncWrites(async))
 		// A third of the runs never compact, a third compact often.
 		c.setSnapshotEvery([]uint64{0, 5, 50}[seed%3])
 		rng := rand.New(rand.NewPCG(seed, 4))
